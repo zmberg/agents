@@ -434,6 +434,8 @@ Request: `namespace`, `sandbox_name`, `sandbox_uid`.
 
 Response: `agent_token`, `expires_at`, `request_id`.
 
+托管 controller 可设置 `--agent-token-issuer-url` 和 `--agent-token-issuer-client-secret=namespace/name`，直接读取专用 mTLS Secret 的 `server-ca.crt`、`tls.crt`、`tls.key`，无需证书文件挂载；Secret 模式与 issuer 的证书文件参数互斥，sandbox-manager 保留文件模式。controller 的独立 informer 只监听指定 namespace/name，读取权限通过该 namespace 的 Role/RoleBinding 收窄为该 Secret 的 `get/list/watch`。每次签发从缓存取得一份完整快照并重建 TLS 客户端；缓存观察到更新后，下次签发生效。缺失或无效的材料拒绝签发，不沿用旧连接池或降级；缓存延迟及已开始的请求不提供即时撤销保证。TLS Secret 不改变签名和 AEAD 根密钥与委托密文的权限隔离要求。
+
 服务端通过 informer 观察到的 Sandbox 验证 UID，并从显式启用身份的注解推导 AgentIdentity。Agent Token 默认有效期为一小时。控制面通过 Sandbox 已配置的 runtime API 将 Token 投递到 `/var/opt/sandbox/agent-token`，仅在原子替换成功后记录有效期。签发通道必须使用专用控制面 mTLS；投递通道独立选择传输方式：既有 envd 可以使用 HTTP，声明 runtime TLS 的 Sandbox 必须使用有效的 TLS 配置，不得降级。runtime TLS 可以只验证服务端，只有 runtime 要求客户端证书时才需要 mTLS。投递请求不得跟随重定向。选择 HTTP 时，部署方承担凭据明文传输的风险，应限制 runtime 的网络可达性。Web Agent 与身份服务的 HTTPS 交换不依赖 runtime mTLS。文件替换本身不保证 checkpoint 或恢复内存不包含先前签发的凭据。
 
 ### 7.3 ExchangePrincipalToken

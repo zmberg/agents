@@ -32,6 +32,7 @@ import (
 	"github.com/spf13/pflag"
 	gozap "go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
@@ -174,6 +175,9 @@ func main() {
 	tracingCfg.BindFlags(flag.CommandLine)
 	var tokenIssuerCfg issuerclient.Config
 	tokenIssuerCfg.BindFlags(flag.CommandLine)
+	var tokenIssuerClientSecret string
+	flag.StringVar(&tokenIssuerClientSecret, "agent-token-issuer-client-secret", "",
+		"Dedicated issuer mTLS Secret (namespace/name), containing server-ca.crt, tls.crt and tls.key; exclusive with issuer certificate files")
 
 	opts := zap.Options{
 		Development: true,
@@ -423,15 +427,41 @@ func main() {
 		setupLog.Info("runtime client TLS disabled, using legacy plaintext runtime paths")
 	}
 
-	tokenIssuer, err := issuerclient.New(tokenIssuerCfg)
+	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
+	defer cancelRun()
+	var tokenIssuer *issuerclient.Client
+	if tokenIssuerClientSecret == "" {
+		tokenIssuer, err = issuerclient.New(tokenIssuerCfg)
+	} else {
+		secretRef, parseErr := utils.ParseSecretRef(tokenIssuerClientSecret)
+		if parseErr != nil {
+			setupLog.Error(parseErr, "invalid agent token issuer client Secret reference")
+			os.Exit(1)
+		}
+		// 独立缓存只监听指定 Secret，不改变其他 controller 的共享缓存范围。
+		secretCache, cacheErr := ctrlcache.New(config, ctrlcache.Options{
+			Scheme: scheme, Mapper: mgr.GetRESTMapper(),
+			DefaultNamespaces:           map[string]ctrlcache.Config{secretRef.Namespace: {}},
+			DefaultFieldSelector:        fields.OneTermEqualSelector("metadata.name", secretRef.Name),
+			ReaderFailOnMissingInformer: true,
+		})
+		if cacheErr != nil {
+			setupLog.Error(cacheErr, "unable to create agent token issuer Secret cache")
+			os.Exit(1)
+		}
+		tokenIssuer, err = issuerclient.NewFromSecret(tokenIssuerCfg, secretCache, secretRef)
+		if err == nil {
+			_, err = secretCache.GetInformer(ctx, &corev1.Secret{}, ctrlcache.BlockUntilSynced(false))
+		}
+		if err == nil {
+			err = mgr.Add(secretCache)
+		}
+	}
 	if err != nil {
 		setupLog.Error(err, "unable to configure agent token issuer")
 		os.Exit(1)
 	}
 	identity.RegisterAgentTokenIssuer(tokenIssuer)
-
-	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
-	defer cancelRun()
 	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, AgentTokenIssuerConfigured: tokenIssuer != nil}
 	var peerManager *peers.MemberlistPeers
 	var peerOutbound *refresh.PeerOutbound
