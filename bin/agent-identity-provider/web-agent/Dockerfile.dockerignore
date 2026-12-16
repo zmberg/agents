@@ -1,0 +1,15 @@
+**
+!go.mod
+!go.sum
+!api/
+!api/**
+!pkg/
+!pkg/**
+!client/
+!client/**
+!proto/
+!proto/**
+!bin/
+!bin/agent-identity-provider/
+!bin/agent-identity-provider/web-agent/
+!bin/agent-identity-provider/web-agent/main.go
