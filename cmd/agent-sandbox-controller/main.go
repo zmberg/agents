@@ -55,6 +55,8 @@ import (
 	sandboxctrl "github.com/openkruise/agents/pkg/controller/sandbox"
 	"github.com/openkruise/agents/pkg/controller/sandboxmetricsgc"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/identity/issuerclient"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/peersecurity"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -172,6 +174,8 @@ func main() {
 	// tracing.Config.BindFlags)
 	var tracingCfg tracing.Config
 	tracingCfg.BindFlags(flag.CommandLine)
+	var tokenIssuerCfg issuerclient.Config
+	tokenIssuerCfg.BindFlags(flag.CommandLine)
 
 	opts := zap.Options{
 		Development: true,
@@ -423,6 +427,13 @@ func main() {
 	} else {
 		setupLog.Info("runtime client TLS disabled, using legacy plaintext runtime paths")
 	}
+
+	tokenIssuer, err := issuerclient.New(tokenIssuerCfg)
+	if err != nil {
+		setupLog.Error(err, "unable to configure agent token issuer")
+		os.Exit(1)
+	}
+	identity.RegisterAgentTokenIssuer(tokenIssuer, runtimeTLSBundle)
 
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancelRun()
