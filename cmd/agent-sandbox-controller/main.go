@@ -437,12 +437,7 @@ func main() {
 
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancelRun()
-	deps := controller.Deps{
-		MetricsCleanup:             metricsGC,
-		RuntimeTLSBundle:           runtimeTLSBundle,
-		AgentTokenIssuerConfigured: tokenIssuer != nil,
-		TemplateBuildTimeout:       templateBuildTimeout,
-	}
+	deps := controller.Deps{MetricsCleanup: metricsGC, RuntimeTLSBundle: runtimeTLSBundle, TemplateBuildTimeout: templateBuildTimeout}
 	var peerManager *peers.MemberlistPeers
 	var peerOutbound *refresh.PeerOutbound
 	if utilfeature.DefaultFeatureGate.Enabled(features.SandboxRouteSyncGate) && peerSelector != "" {
