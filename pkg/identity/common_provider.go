@@ -17,22 +17,35 @@ limitations under the License.
 package identity
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"path"
+	"strconv"
+	"strings"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/google/uuid"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/issuerclient"
 	"github.com/openkruise/agents/pkg/identity/tokenapi"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	agentsruntime "github.com/openkruise/agents/pkg/utils/runtime"
 	"github.com/openkruise/agents/proto/envd/process"
+	"github.com/openkruise/agents/proto/envd/process/processconnect"
 )
 
 // defaultAccessTokenLifetime is the lifetime the community default provider
@@ -87,15 +100,16 @@ func (u *defaultTokenProvider) PropagateSecurityToken(_ context.Context, _ *agen
 
 // RegisterAgentTokenIssuer configures opted-in Sandbox identity at startup.
 // Gateway tokens and non-opted-in calls still use the existing provider.
-func RegisterAgentTokenIssuer(issuer *issuerclient.Client) {
+func RegisterAgentTokenIssuer(issuer *issuerclient.Client, runtimeTLSBundle *agentsruntime.TLSBundle) {
 	if issuer != nil {
-		RegisterProvider(&agentTokenProvider{issuer: issuer, fallback: provider})
+		RegisterProvider(&agentTokenProvider{issuer: issuer, runtimeTLSBundle: runtimeTLSBundle, fallback: provider})
 	}
 }
 
 type agentTokenProvider struct {
-	issuer   *issuerclient.Client
-	fallback IdentityProvider
+	issuer           *issuerclient.Client
+	runtimeTLSBundle *agentsruntime.TLSBundle
+	fallback         IdentityProvider
 }
 
 func (p *agentTokenProvider) IssueToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox, opts TokenOptions) (*TokenResponse, error) {
@@ -163,45 +177,50 @@ func (p *agentTokenProvider) PropagateSecurityToken(ctx context.Context, sbx *ag
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	deliveryOption := agentsruntime.WithNoRedirects()
-	if sbx.GetAnnotations()[agentsv1alpha1.AnnotationRuntimeTLSPort] != "" {
-		deliveryOption = agentsruntime.WithRequiredTLS()
+	endpoint, httpClient, err := p.agentTokenDeliveryClient(sbx)
+	if err != nil {
+		return fmt.Errorf("configure agent token delivery: %w", err)
 	}
-	opts = append(append([]agentsruntime.Option(nil), opts...), deliveryOption)
-	runtime := agentsruntime.NewRuntime(sbx, opts...)
+	defer httpClient.CloseIdleConnections()
+	procClient := processconnect.NewProcessClient(httpClient, strings.TrimRight(endpoint.String(), "/"), connect.WithGRPC())
+	accessToken := sandboxobservation.AccessToken(sbx)
 	target := tokenapi.AgentTokenFile
 	staged := path.Join(path.Dir(target), ".agent-token-"+rand.Text())
 	run := func(ctx context.Context, script string) error {
-		result, err := runtime.Process().Run(ctx, agentsruntime.RunCommandRequest{
-			ProcessConfig: &process.ProcessConfig{Cmd: "/bin/sh", Args: []string{"-eu", "-c", script, "agent-token", staged, target}},
-			AuthUser:      "root", Timeout: 5 * time.Second, ProcessTimeout: 5 * time.Second,
-			OutputOptions: agentsruntime.ProcessOutputOptions{MaxBytes: 128, SuppressResultLog: true},
-		})
-		if err != nil || !result.Exited || result.ExitCode != 0 {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req := connect.NewRequest(&process.StartRequest{Process: &process.ProcessConfig{
+			Cmd: "/bin/sh", Args: []string{"-eu", "-c", script, "agent-token", staged, target},
+		}})
+		setAgentTokenDeliveryHeaders(req.Header(), accessToken)
+		req.Header().Set("Connect-Timeout-Ms", "5000")
+		stream, err := procClient.Start(callCtx, req)
+		if err == nil {
+			var end *process.ProcessEvent_EndEvent
+			for stream.Receive() {
+				if event := stream.Msg().GetEvent().GetEnd(); event != nil {
+					end = event
+				}
 			}
-			return fmt.Errorf("runtime credential file operation failed")
+			closeErr := stream.Close()
+			if stream.Err() == nil && closeErr == nil && end != nil && end.GetExited() && end.GetExitCode() == 0 && end.Error == nil {
+				return nil
+			}
 		}
-		return nil
+		if err := callCtx.Err(); err != nil {
+			return err
+		}
+		return errors.New("runtime credential file operation failed")
 	}
 	if err := run(ctx, stageAgentToken); err != nil {
 		return fmt.Errorf("prepare agent token file: %w", err)
 	}
-	result, err := runtime.Filesystem().Write(ctx, agentsruntime.WriteFileRequest{
-		FilePath: staged, Content: []byte(resp.AccessToken), AuthUser: "root", Timeout: 5 * time.Second,
-	})
-	if err == nil && result.StatusCode >= http.StatusOK && result.StatusCode < http.StatusMultipleChoices {
-		if err = run(ctx, publishAgentToken); err == nil {
-			return nil
-		}
+	if err = uploadAgentToken(ctx, httpClient, endpoint, staged, accessToken, resp.AccessToken); err != nil {
+		err = fmt.Errorf("upload agent token file: %w", err)
+	} else if err = run(ctx, publishAgentToken); err != nil {
 		err = fmt.Errorf("publish agent token file: %w", err)
 	} else {
-		// Server-provided diagnostics may contain the uploaded token.
-		err = fmt.Errorf("upload agent token file failed (HTTP status %d)", result.StatusCode)
-		if ctx.Err() != nil {
-			err = fmt.Errorf("upload agent token file: %w", ctx.Err())
-		}
+		return nil
 	}
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cleanupCancel()
@@ -209,4 +228,102 @@ func (p *agentTokenProvider) PropagateSecurityToken(ctx context.Context, sbx *ag
 		return fmt.Errorf("%w; protected staging file cleanup failed: %w", err, cleanupErr)
 	}
 	return err
+}
+
+// The shared Runtime client cannot disable redirects for an individual delivery.
+// Use a private client for both the process RPCs and the credential upload.
+func (p *agentTokenProvider) agentTokenDeliveryClient(sbx *agentsv1alpha1.Sandbox) (*url.URL, *http.Client, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
+	client := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if rawPort := sbx.GetAnnotations()[agentsv1alpha1.AnnotationRuntimeTLSPort]; rawPort != "" {
+		port, err := strconv.Atoi(rawPort)
+		if err != nil || port <= 0 || port > 65535 {
+			return nil, nil, errors.New("invalid runtime TLS port")
+		}
+		if p.runtimeTLSBundle == nil {
+			return nil, nil, errors.New("runtime declares TLS but no client TLS bundle is configured")
+		}
+		ip, err := netip.ParseAddr(sbx.Status.PodInfo.PodIP)
+		if err != nil {
+			return nil, nil, errors.New("runtime TLS requires a valid Pod IP")
+		}
+		roots, cert, err := p.runtimeTLSBundle.Parsed()
+		if err != nil {
+			return nil, nil, fmt.Errorf("load runtime TLS material: %w", err)
+		}
+		transport.TLSClientConfig = &tls.Config{
+			RootCAs: roots, ServerName: agentsruntime.RuntimeServerSNI, MinVersion: tls.VersionTLS12,
+		}
+		if cert != nil {
+			transport.TLSClientConfig.Certificates = []tls.Certificate{*cert}
+		}
+		portText := strconv.Itoa(port)
+		target := net.JoinHostPort(ip.String(), portText)
+		transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, target)
+		}
+		return &url.URL{Scheme: "https", Host: net.JoinHostPort(agentsruntime.RuntimeServerSNI, portText)}, client, nil
+	}
+	endpoint, err := url.Parse(agentsruntime.GetRuntimeURL(sbx))
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Hostname() == "" ||
+		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+		return nil, nil, errors.New("invalid sandbox runtime URL")
+	}
+	return endpoint, client, nil
+}
+
+func setAgentTokenDeliveryHeaders(header http.Header, accessToken string) {
+	header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("root:")))
+	if accessToken != "" {
+		header.Set("X-Access-Token", accessToken)
+	}
+}
+
+func uploadAgentToken(ctx context.Context, client *http.Client, endpoint *url.URL, filePath, accessToken, agentToken string) error {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", path.Base(filePath))
+	if err != nil {
+		return fmt.Errorf("create runtime file upload: %w", err)
+	}
+	if _, err := io.WriteString(part, agentToken); err != nil {
+		return fmt.Errorf("encode runtime file upload: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("finish runtime file upload: %w", err)
+	}
+	uploadURL := endpoint.JoinPath("files")
+	uploadURL.RawQuery = url.Values{"path": {filePath}, "username": {"root"}}.Encode()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL.String(), &body)
+	if err != nil {
+		return errors.New("build runtime file upload request")
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	setAgentTokenDeliveryHeaders(req.Header, accessToken)
+	response, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("runtime file upload request failed")
+	}
+	// Do not expose server diagnostics, which can echo the uploaded token.
+	closeErr := response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("runtime file upload returned HTTP %d", response.StatusCode)
+	}
+	if closeErr != nil {
+		return errors.New("close runtime file upload response")
+	}
+	return nil
 }

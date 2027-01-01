@@ -433,7 +433,7 @@ func main() {
 		setupLog.Error(err, "unable to configure agent token issuer")
 		os.Exit(1)
 	}
-	identity.RegisterAgentTokenIssuer(tokenIssuer)
+	identity.RegisterAgentTokenIssuer(tokenIssuer, runtimeTLSBundle)
 
 	ctx, cancelRun := context.WithCancel(ctrl.SetupSignalHandler())
 	defer cancelRun()

@@ -18,7 +18,7 @@ package identity
 
 import (
 	"context"
-	"encoding/pem"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/cert"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/issuerclient"
@@ -74,29 +75,32 @@ func TestSecurityTokenPropagatorCount_Empty(t *testing.T) {
 
 func TestAgentTokenDeliveryTransport(t *testing.T) {
 	saved := provider
-	RegisterAgentTokenIssuer(&issuerclient.Client{})
 	t.Cleanup(func() { RegisterProvider(saved) })
+	caPEM, keyPEM, err := cert.GenerateSelfSignedCertKey(agentsruntime.RuntimeServerSNI, nil, nil)
+	require.NoError(t, err)
+	serverCert, err := tls.X509KeyPair(caPEM, keyPEM)
+	require.NoError(t, err)
 
 	tests := []struct {
-		name          string
-		tls           bool
-		missingBundle bool
-		omitOptions   bool
-		invalidCA     bool
-		redirect      bool
-		emptyToken    bool
-		wantErr       bool
-		wantProcesses int32
-		wantUploads   int32
+		name            string
+		tls             bool
+		missingBundle   bool
+		invalidCA       bool
+		redirect        bool
+		redirectProcess bool
+		emptyToken      bool
+		wantErr         bool
+		wantProcesses   int32
+		wantUploads     int32
 	}{
-		{name: "既有 HTTP envd", wantProcesses: 2, wantUploads: 1},
-		{name: "仅服务端认证的 TLS", tls: true, wantProcesses: 2, wantUploads: 1},
-		{name: "声明 TLS 但无证书配置", tls: true, missingBundle: true, wantErr: true},
-		{name: "声明 TLS 但调用者遗漏传输选项", tls: true, omitOptions: true, wantErr: true},
-		{name: "无效 CA 不降级", tls: true, invalidCA: true, wantErr: true},
-		{name: "HTTP 上传不跟随重定向", redirect: true, wantErr: true, wantProcesses: 2, wantUploads: 1},
-		{name: "TLS 上传不跟随重定向", tls: true, redirect: true, wantErr: true, wantProcesses: 2, wantUploads: 1},
-		{name: "空 Token 不投递", emptyToken: true, wantErr: true},
+		{name: "legacy HTTP envd", wantProcesses: 2, wantUploads: 1},
+		{name: "TLS without caller options", tls: true, wantProcesses: 2, wantUploads: 1},
+		{name: "declared TLS without a bundle", tls: true, missingBundle: true, wantErr: true},
+		{name: "invalid CA does not downgrade", tls: true, invalidCA: true, wantErr: true},
+		{name: "HTTP upload does not follow redirects", redirect: true, wantErr: true, wantProcesses: 2, wantUploads: 1},
+		{name: "TLS upload does not follow redirects", tls: true, redirect: true, wantErr: true, wantProcesses: 2, wantUploads: 1},
+		{name: "process request does not follow redirects", redirectProcess: true, wantErr: true},
+		{name: "empty token is not delivered", emptyToken: true, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -108,6 +112,10 @@ func TestAgentTokenDeliveryTransport(t *testing.T) {
 			t.Cleanup(target.Close)
 
 			mux := http.NewServeMux()
+			mux.HandleFunc("/redirected", func(w http.ResponseWriter, _ *http.Request) {
+				redirected.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
 			mux.Handle(processconnect.ProcessStartProcedure, connect.NewServerStreamHandler(
 				processconnect.ProcessStartProcedure,
 				func(_ context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
@@ -144,19 +152,30 @@ func TestAgentTokenDeliveryTransport(t *testing.T) {
 				assert.NoError(t, err)
 				assert.Equal(t, "test-agent-token", string(content))
 				if tt.redirect {
-					http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+					destination := target.URL
+					if tt.tls {
+						destination = "/redirected"
+					}
+					http.Redirect(w, r, destination, http.StatusTemporaryRedirect)
 					return
 				}
 				w.WriteHeader(http.StatusOK)
 			})
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, tt.tls, r.TLS != nil)
+				assert.Equal(t, "test-runtime-token", r.Header.Get("X-Access-Token"))
 				if r.TLS != nil {
-					assert.Empty(t, r.TLS.PeerCertificates)
+					assert.Equal(t, agentsruntime.RuntimeServerSNI, r.TLS.ServerName)
+				}
+				if tt.redirectProcess && r.URL.Path == processconnect.ProcessStartProcedure {
+					http.Redirect(w, r, target.URL, http.StatusFound)
+					return
 				}
 				mux.ServeHTTP(w, r)
 			}))
 			if tt.tls {
+				server.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
+				server.EnableHTTP2 = true
 				server.StartTLS()
 			} else {
 				server.Start()
@@ -165,7 +184,9 @@ func TestAgentTokenDeliveryTransport(t *testing.T) {
 
 			sbx := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
 				Name: "delivery", Namespace: "default", Annotations: map[string]string{
-					AnnotationAgentName: "web-agent", agentsv1alpha1.AnnotationRuntimeURL: server.URL,
+					AnnotationAgentName:                         "web-agent",
+					agentsv1alpha1.AnnotationRuntimeURL:         server.URL,
+					agentsv1alpha1.AnnotationRuntimeAccessToken: "test-runtime-token",
 				},
 			}}
 			var bundle *agentsruntime.TLSBundle
@@ -174,9 +195,8 @@ func TestAgentTokenDeliveryTransport(t *testing.T) {
 				require.NoError(t, err)
 				sbx.Status.PodInfo.PodIP = host
 				sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = port
-				bundle = &agentsruntime.TLSBundle{CABundle: pem.EncodeToMemory(&pem.Block{
-					Type: "CERTIFICATE", Bytes: server.Certificate().Raw,
-				})}
+				sbx.Annotations[agentsv1alpha1.AnnotationRuntimeURL] = target.URL
+				bundle = &agentsruntime.TLSBundle{CABundle: caPEM}
 				if tt.invalidCA {
 					bundle.CABundle = []byte("invalid CA")
 				}
@@ -184,27 +204,17 @@ func TestAgentTokenDeliveryTransport(t *testing.T) {
 					bundle = nil
 				}
 			}
-			opts, err := agentsruntime.TransportOptionsFor(sbx, bundle)
-			if tt.missingBundle {
+			RegisterProvider(saved)
+			RegisterAgentTokenIssuer(&issuerclient.Client{}, bundle)
+			resp := &TokenResponse{AccessToken: "test-agent-token"}
+			if tt.emptyToken {
+				resp.AccessToken = ""
+			}
+			err := PropagateSandboxToken(t.Context(), sbx, resp)
+			if tt.wantErr {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
-				if tt.tls {
-					opts = append(opts, agentsruntime.WithAuthority("example.com"))
-				}
-				if tt.omitOptions {
-					opts = nil
-				}
-				resp := &TokenResponse{AccessToken: "test-agent-token"}
-				if tt.emptyToken {
-					resp.AccessToken = ""
-				}
-				err = PropagateSandboxToken(t.Context(), sbx, resp, opts...)
-				if tt.wantErr {
-					require.Error(t, err)
-				} else {
-					require.NoError(t, err)
-				}
 			}
 			assert.Equal(t, tt.wantProcesses, processes.Load())
 			assert.Equal(t, tt.wantUploads, uploads.Load())

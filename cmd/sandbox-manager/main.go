@@ -457,7 +457,7 @@ func main() {
 	if err := startupHook(hookCtx, clientConfig); err != nil {
 		klog.Fatalf("startup hook failed: %v", err)
 	}
-	identity.RegisterAgentTokenIssuer(tokenIssuer)
+	identity.RegisterAgentTokenIssuer(tokenIssuer, runtimeTLSBundle)
 
 	sandboxController := e2b.NewController(e2b.ControllerOptions{
 		Domain:          domain,
